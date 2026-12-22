@@ -20,7 +20,7 @@ param(
     [switch]$Capturar           # (sem interface) faz a captura de pacotes no teste de rede
 )
 
-$Global:VersaoApp = '2.0.0'
+$Global:VersaoApp = '2.1.0'
 $ErrorActionPreference = 'Continue'
 try { Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force -ErrorAction Stop } catch {}
 
@@ -375,13 +375,16 @@ $Global:Testes = @(
 
     $R.Metricas.Build = $build
     $R.Metricas.UptimeDias = [math]::Round($up.TotalDays, 1)
+    $R.Metricas.InstaladoEm = (Fmt $os.InstallDate)
     $R.Extra.Resumo = @{
         Computador = $env:COMPUTERNAME
         Modelo     = ("{0} {1}" -f $cs.Manufacturer, $cs.Model)
+        PlacaMae   = ("{0} {1}" -f $bb.Manufacturer, $bb.Product).Trim()
         Serie      = [string]$bios.SerialNumber
         SO         = ("{0} {1} (build {2})" -f $os.Caption, $disp, $os.BuildNumber)
         CPU        = ("$($cpu.Name)".Trim())
         RAM        = ("{0} GB" -f [math]::Round($cs.TotalPhysicalMemory / 1GB, 0))
+        InstaladoEm = (Fmt $os.InstallDate)
     }
 
     if ($up.TotalDays -gt 14) {
@@ -643,6 +646,7 @@ public static class AuditorMem {
         if ($rc.ReadErrorsUncorrected -gt 0) { Add-Achado $R 'Desempenho' 'Alto' "Disco $($pd.FriendlyName) com $($rc.ReadErrorsUncorrected) erro(s) de leitura não corrigidos." 'Fazer backup e testar o disco com a ferramenta do fabricante; substituir se os erros aumentarem.' 1 }
         if ($ehSis -and $tipo -eq 'HDD') { Add-Achado $R 'Desempenho' 'Alto' 'O Windows está instalado em um HDD (disco mecânico) - principal causa de lentidão.' 'Substituir por SSD (SATA ou NVMe, conforme a placa-mãe). É o upgrade com maior ganho de velocidade.' 2.5 -Upgrade }
     }
+    $R.Metricas.TemNVMe = (@(Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { [string]$_.BusType -eq '17' }).Count -gt 0)
     Add-Tabela $R 'Discos físicos' $linhas
     if (-not $R.Metricas.TipoSistema) { $R.Metricas.TipoSistema = 'Não identificado' }
 
@@ -950,6 +954,60 @@ public static class AuditorBench {
     else { Add-Item $R 'Internet (ping 8.8.8.8)' 'Sem resposta' 'Atenção'; $R.Metricas.Internet = $false }
     $dnsOk = Resolve-DnsName 'www.microsoft.com' -Type A -QuickTimeout -ErrorAction SilentlyContinue
     Add-Item $R 'Resolução de nomes (DNS)' $(if ($dnsOk) { 'OK' } else { 'Falhou' }) $(if ($dnsOk) { 'OK' } else { 'Atenção' })
+
+    # ----- Velocidade da internet e diagnóstico do cabo (visão do cliente) -----
+    Log 'Conferindo a placa de rede e medindo a velocidade da internet...'
+    $adInet = $null
+    $cfgGw = @($cfgs | Where-Object { $_.IPv4DefaultGateway })
+    if ($cfgGw.Count) { $adInet = @($ads | Where-Object { $_.ifIndex -eq $cfgGw[0].InterfaceIndex })[0] }
+    if (-not $adInet -and $ads.Count) { $adInet = $ads[0] }
+    $temWifi = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { [string]$_.PhysicalMediaType -match '802\.11' -or [string]$_.InterfaceDescription -match 'Wi-?Fi|Wireless|802\.11' }).Count -gt 0
+    $R.Metricas.RedeTemWifi = $temWifi
+    if ($adInet) {
+        $ehWifi = ([string]$adInet.PhysicalMediaType -match '802\.11') -or ([string]$adInet.InterfaceDescription -match 'Wi-?Fi|Wireless|802\.11')
+        $conex = if ($ehWifi) { 'Wi-Fi' } else { 'Cabo de rede' }
+        $negMbps = [math]::Round([double]$adInet.Speed / 1e6, 0)
+        if ($negMbps -le 0 -and [string]$adInet.LinkSpeed -match '([\d\.]+)\s*([GM])') { $n = [double]($Matches[1] -replace ',', '.'); if ($Matches[2] -eq 'G') { $n *= 1000 }; $negMbps = [math]::Round($n, 0) }
+        $capMbps = $negMbps
+        try {
+            $vv = @((Get-NetAdapterAdvancedProperty -Name $adInet.Name -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'Speed|Duplex' }).ValidDisplayValues)
+            $mp = 0.0
+            foreach ($s in $vv) { if ($s -match '([\d\.]+)\s*Gbps') { $v = [double]($Matches[1] -replace ',', '.') * 1000 } elseif ($s -match '([\d\.]+)\s*Mbps') { $v = [double]($Matches[1] -replace ',', '.') } else { $v = 0 }; if ($v -gt $mp) { $mp = $v } }
+            if ($mp -gt 0) { $capMbps = [math]::Round($mp, 0) }
+        } catch {}
+        if ($capMbps -lt $negMbps) { $capMbps = $negMbps }
+        if ($capMbps -le 0) { if ([string]$adInet.InterfaceDescription -match '2\.5\s*G') { $capMbps = 2500 } elseif ([string]$adInet.InterfaceDescription -match 'Gig|GbE|1000') { $capMbps = 1000 } }
+        $R.Metricas.RedeConexao = $conex
+        $R.Metricas.RedePlaca = [string]$adInet.InterfaceDescription
+        $R.Metricas.RedeLigadaEm = $negMbps
+        $R.Metricas.RedePlacaAceita = $capMbps
+        $linkBaixo = (-not $ehWifi -and $capMbps -ge 1000 -and $negMbps -gt 0 -and $negMbps -le 100)
+        Add-Item $R 'Conexão com a internet' $conex
+        if ($capMbps -gt 0) { Add-Item $R 'Placa de rede' ("{0} — aceita {1} Mb/s" -f $adInet.InterfaceDescription, $capMbps) }
+        if ($negMbps -gt 0) { Add-Item $R 'Velocidade da ligação (link)' ("{0} Mb/s" -f $negMbps) $(if ($linkBaixo) { 'Atenção' } else { 'OK' }) }
+        if ($linkBaixo) { Add-Achado $R 'Desempenho' 'Médio' ("A placa de rede aceita {0} Mb/s, mas está ligada em apenas {1} Mb/s." -f $capMbps, $negMbps) 'Trocar o cabo de rede por um Cat 5e/6 em bom estado e testar outra porta do switch/roteador: um fio rompido ou mal crimpado faz a placa gigabit cair para 100 Mb/s. Se o plano do cliente for de até 100 Mega, não muda nada para ele.' 0.3 -Upgrade }
+    }
+    $dlMbps = $null
+    if ($R.Metricas.Internet) {
+        $tmpSpd = Join-Path $env:TEMP ('nvspd_{0}.bin' -f ([guid]::NewGuid().ToString('N')))
+        $pp = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
+        try {
+            $swd = [Diagnostics.Stopwatch]::StartNew()
+            Invoke-WebRequest -Uri 'https://speed.cloudflare.com/__down?bytes=20000000' -OutFile $tmpSpd -UseBasicParsing -TimeoutSec 25 -ErrorAction Stop
+            $swd.Stop()
+            $sz = (Get-Item $tmpSpd -ErrorAction SilentlyContinue).Length
+            if ($sz -gt 0 -and $swd.Elapsed.TotalSeconds -gt 0) { $dlMbps = [math]::Round(($sz * 8 / 1e6) / $swd.Elapsed.TotalSeconds, 0) }
+        }
+        catch { Log "Nao foi possivel medir o download: $($_.Exception.Message)" }
+        finally { $ProgressPreference = $pp; Remove-Item $tmpSpd -ErrorAction SilentlyContinue }
+    }
+    if ($null -ne $dlMbps) {
+        $R.Metricas.RedeDownload = $dlMbps
+        if ($lat) { $R.Metricas.RedePing = $lat }
+        Add-Item $R 'Velocidade de download medida' ("{0} Mb/s" -f $dlMbps)
+        if ($lat) { Add-Item $R 'Tempo de resposta (ping)' ("{0} ms" -f $lat) }
+    }
+    else { Add-Item $R 'Velocidade de download medida' 'Não foi possível medir agora (sem internet ou bloqueado)' 'Info' }
 
     Log 'Mapeando portas TCP em escuta e processos responsáveis...'
     $procs = @{}; Get-Process | ForEach-Object { $procs[$_.Id] = $_.ProcessName }
@@ -1588,13 +1646,20 @@ public static class AuditorBench {
     $whea = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; Level = 1, 2, 3; StartTime = $d30 } -ErrorAction SilentlyContinue)
     $disk = @()
     foreach ($pv in @('disk', 'Ntfs', 'stornvme', 'storahci', 'iaStorA', 'iaStorAC')) { $disk += @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = $pv; Level = 1, 2, 3; StartTime = $d30 } -ErrorAction SilentlyContinue | Where-Object { $_.Id -in 7, 11, 51, 55, 98, 129, 153, 157 }) }
-    Add-Item $R 'Telas azuis (BSOD) - 30 dias' $bsod.Count $(if ($bsod.Count) { 'Crítico' } else { 'OK' })
-    Add-Item $R 'Desligamentos inesperados - 30 dias' $kp.Count $(if ($kp.Count -gt 2) { 'Atenção' } else { 'OK' })
+    $dBsod = @(@($bsod | ForEach-Object { $_.TimeCreated.ToString('dd/MM') }) | Select-Object -Unique)
+    $dKp = @(@($kp | ForEach-Object { $_.TimeCreated.ToString('dd/MM') }) | Select-Object -Unique)
+    $txtBsod = if ($dBsod.Count) { ("em {0}" -f ($dBsod -join ', ')) } else { '' }
+    $txtKp = if ($dKp.Count) { ("em {0}" -f ($dKp -join ', ')) } else { '' }
+    Add-Item $R 'Telas azuis (BSOD) - 30 dias' (("{0} {1}" -f $bsod.Count, $txtBsod).Trim()) $(if ($bsod.Count) { 'Crítico' } else { 'OK' })
+    Add-Item $R 'Desligamentos inesperados - 30 dias' (("{0} {1}" -f $kp.Count, $txtKp).Trim()) $(if ($kp.Count -gt 2) { 'Atenção' } else { 'OK' })
     Add-Item $R 'Erros de disco/controladora - 30 dias' $disk.Count $(if ($disk.Count) { 'Crítico' } else { 'OK' })
     Add-Item $R 'Erros de hardware (WHEA) - 30 dias' $whea.Count $(if ($whea.Count) { 'Crítico' } else { 'OK' })
     $R.Metricas.BSOD = $bsod.Count
-    if ($bsod.Count) { Add-Achado $R 'Desempenho' 'Alto' "$($bsod.Count) tela(s) azul(is) (BSOD) nos últimos 30 dias." 'Atualizar drivers/BIOS, testar a memória RAM (mdsched) e analisar os arquivos de despejo em C:\Windows\Minidump.' 1.5 }
-    if ($kp.Count -gt 2) { Add-Achado $R 'Desempenho' 'Médio' "$($kp.Count) desligamentos inesperados nos últimos 30 dias." 'Verificar fonte/nobreak, superaquecimento e estabilidade elétrica.' 0.5 }
+    $R.Metricas.BSODDatas = ($dBsod -join ', ')
+    $R.Metricas.Deslig = $kp.Count
+    $R.Metricas.DesligDatas = ($dKp -join ', ')
+    if ($bsod.Count) { Add-Achado $R 'Desempenho' 'Alto' (("$($bsod.Count) tela(s) azul(is) (BSOD) nos últimos 30 dias {0}." -f $txtBsod).Trim()) 'Atualizar drivers/BIOS, testar a memória RAM (mdsched) e analisar os arquivos de despejo em C:\Windows\Minidump.' 1.5 }
+    if ($kp.Count -gt 2) { Add-Achado $R 'Desempenho' 'Médio' (("$($kp.Count) desligamentos inesperados nos últimos 30 dias {0}." -f $txtKp).Trim()) 'Verificar fonte/nobreak, superaquecimento e estabilidade elétrica.' 0.5 }
     if ($disk.Count) { Add-Achado $R 'Desempenho' 'Alto' "$($disk.Count) erro(s) de disco/controladora registrados nos últimos 30 dias." 'Fazer backup, executar chkdsk e testar o disco; substituir se os erros persistirem.' 1.5 -Upgrade }
     if ($whea.Count) { Add-Achado $R 'Desempenho' 'Alto' "$($whea.Count) erro(s) de hardware (WHEA) registrados." 'Verificar CPU/memória/temperaturas e atualizar a BIOS.' 1 }
 
@@ -2070,6 +2135,10 @@ ul { margin: 1mm 0 2mm 5mm; padding-left: 3mm; } li { margin-bottom: 1mm; }
     & $Wr "<div><b>Computador:</b> $(Esc $res.Computador)</div><div><b>Equipamento:</b> $(Esc $res.Modelo)</div>"
     & $Wr "<div><b>Nº de série:</b> $(Esc $res.Serie)</div><div><b>Sistema:</b> $(Esc $res.SO)</div>"
     & $Wr "<div><b>Processador:</b> $(Esc $res.CPU)</div><div><b>Memória:</b> $(Esc $res.RAM)</div>"
+    $nvme = Mget 'disco' 'TemNVMe'
+    $txtNvme = if ($null -eq $nvme) { $null } elseif ($nvme) { 'Sim (disco NVMe instalado)' } else { 'Não há disco NVMe neste computador' }
+    if ($res.PlacaMae -or $res.InstaladoEm) { & $Wr "<div><b>Placa-mãe:</b> $(Esc $res.PlacaMae)</div><div><b>Windows instalado em:</b> $(Esc $res.InstaladoEm)</div>" }
+    if ($txtNvme) { & $Wr "<div><b>Armazenamento NVMe:</b> $(Esc $txtNvme)</div><div></div>" }
     & $Wr "</div>"
 
     $cnt = $Notas.Contagem
@@ -2115,10 +2184,35 @@ ul { margin: 1mm 0 2mm 5mm; padding-left: 3mm; } li { margin-bottom: 1mm; }
     $ramG = Mget 'memoria' 'RamGB'; $ramU = Mget 'memoria' 'RamUso'; $slots = Mget 'memoria' 'SlotsLivres'
     if ($ramG) { & $kc (Get-SitArea 'memoria') 'Memória RAM' ("$ramG GB") ("$(if($null -ne $ramU){"$ramU% em uso"})$(if($null -ne $slots){" · $slots slot(s) livre(s)"})") }
     $bsod = Mget 'eventos' 'BSOD'
-    if ($null -ne $bsod) { & $kc (Get-Classe (& { if ([int]$bsod -gt 0) { 'Atenção' } else { 'OK' } })) 'Estabilidade (30 dias)' ("$bsod") 'tela(s) azul(is)' }
+    $bsodD = Mget 'eventos' 'BSODDatas'; $desl = Mget 'eventos' 'Deslig'; $deslD = Mget 'eventos' 'DesligDatas'
+    if ($null -ne $bsod) {
+        $subEst = "tela(s) azul(is)"; if ($bsodD) { $subEst = "tela(s) azul(is) em $bsodD" }
+        & $kc (Get-Classe (& { if ([int]$bsod -gt 0) { 'Atenção' } else { 'OK' } })) 'Estabilidade (30 dias)' ("$bsod") $subEst
+    }
+    if ($null -ne $desl -and [int]$desl -gt 0) {
+        $subD = "desligamento(s) de repente"; if ($deslD) { $subD = "de repente em $deslD" }
+        & $kc (Get-Classe (& { if ([int]$desl -gt 2) { 'Atenção' } else { 'OK' } })) 'Desligamentos (30 dias)' ("$desl") $subD
+    }
+    $rdDown = Mget 'rede' 'RedeDownload'; $rdConex = Mget 'rede' 'RedeConexao'; $rdLig = Mget 'rede' 'RedeLigadaEm'; $rdAceita = Mget 'rede' 'RedePlacaAceita'
+    if ($null -ne $rdDown -or $rdConex) {
+        $vInet = if ($null -ne $rdDown) { "$rdDown Mb/s" } else { ($(if ($rdConex) { $rdConex } else { '—' })) }
+        $sInet = @(); if ($rdConex) { $sInet += $rdConex }; if ($null -ne $rdLig) { $sInet += "ligada em $rdLig Mb/s" }
+        $clsInet = Get-Classe (& { if ($null -ne $rdAceita -and $null -ne $rdLig -and [int]$rdAceita -ge 1000 -and [int]$rdLig -le 100 -and [int]$rdLig -gt 0 -and $rdConex -ne 'Wi-Fi') { 'Atenção' } else { 'OK' } })
+        & $kc $clsInet 'Internet' $vInet ($sInet -join ' · ')
+    }
     $bat = Mget 'desempenho' 'Bateria'
     if ($null -ne $bat) { & $kc (Get-Classe (& { if ([int]$bat -lt 60) { 'Atenção' } else { 'OK' } })) 'Bateria do notebook' ("$bat%") 'da capacidade original' }
     & $Wr "</div>"
+
+    # Internet e rede (visão do cliente)
+    if ($rdConex -or $null -ne $rdDown) {
+        & $Wr "<h2>Internet e rede</h2><div class='ident' style='margin-bottom:2mm'>"
+        if ($null -ne $rdDown) { & $Wr "<div><b>Velocidade medida:</b> $rdDown Mb/s de download$(if($null -ne (Mget 'rede' 'RedePing')){" · " + (Mget 'rede' 'RedePing') + ' ms de resposta'})</div>" }
+        if ($rdConex) { & $Wr "<div><b>Conexão:</b> $(Esc $rdConex)</div>" }
+        if (Mget 'rede' 'RedePlaca') { & $Wr "<div><b>Placa de rede:</b> $(Esc (Mget 'rede' 'RedePlaca'))$(if($null -ne $rdAceita){" — aceita $rdAceita Mb/s"})</div>" }
+        if ($null -ne $rdLig) { & $Wr "<div><b>Ligada em:</b> $rdLig Mb/s$(if($null -ne $rdAceita -and $null -ne $rdLig -and [int]$rdAceita -ge 1000 -and [int]$rdLig -le 100 -and [int]$rdLig -gt 0 -and $rdConex -ne 'Wi-Fi'){' (a placa aceita bem mais — provável cabo)'})</div>" }
+        & $Wr "</div><p class='obs' style='font-style:normal'>Medido aqui na loja. Em casa, a velocidade depende do plano de internet e do roteador.</p>"
+    }
 
     # Mapa de setores do disco
     $mapas = Mget 'disco' 'MapaDiscos'
@@ -3418,6 +3512,52 @@ function Build-Orcamento {
 }
 function Get-OrcPrecos { $h = @{}; if ($Global:OrcCampos) { foreach ($k in $Global:OrcCampos.Keys) { $v = $Global:OrcCampos[$k].Text.Trim(); if ($v) { $h[$k] = $v } } }; return $h }
 
+$Global:TabEntrega = $null; $Global:EntregaAprov = $null; $Global:EntregaPrazo = $null; $Global:EntregaSaida = $null
+function Build-Entrega {
+    if ($Global:TabEntrega) { try { [void]$tabs.TabPages.Remove($Global:TabEntrega) } catch {} }
+    $tp = New-Object Windows.Forms.TabPage; $tp.Text = 'Entrega'; $tp.BackColor = [Drawing.Color]::White; $tp.Padding = New-Object Windows.Forms.Padding(3)
+    $hp = New-Object Windows.Forms.Panel; $hp.Dock = 'Fill'; $hp.AutoScroll = $true
+    $yy = 10
+    $tt = New-Object Windows.Forms.Label; $tt.Text = 'Tudo certo para entregar?'; $tt.Location = New-Object Drawing.Point(8, $yy); $tt.AutoSize = $true; $tt.Font = New-Object Drawing.Font('Segoe UI', 13, [Drawing.FontStyle]::Bold); $tt.ForeColor = [Drawing.Color]::FromArgb(18, 52, 86); $hp.Controls.Add($tt); $yy += 30
+    $st = New-Object Windows.Forms.Label; $st.Text = 'Confira os dados, marque o que o cliente aprovou e finalize o atendimento (gera o laudo e o parecer).'; $st.Location = New-Object Drawing.Point(8, $yy); $st.Size = New-Object Drawing.Size(770, 18); $st.ForeColor = [Drawing.Color]::FromArgb(70, 101, 129); $hp.Controls.Add($st); $yy += 30
+    $hd = New-Object Windows.Forms.Label; $hd.Text = ("Cliente: {0}    |    OS: {1}    |    Técnico: {2}" -f $txtCliente.Text.Trim(), $txtOS.Text.Trim(), $txtTecnico.Text.Trim()); $hd.Location = New-Object Drawing.Point(8, $yy); $hd.Size = New-Object Drawing.Size(770, 20); $hd.Font = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold); $hp.Controls.Add($hd); $yy += 30
+    $lbA = New-Object Windows.Forms.Label; $lbA.Text = 'O que o cliente aprovou:'; $lbA.Location = New-Object Drawing.Point(8, $yy); $lbA.AutoSize = $true; $hp.Controls.Add($lbA); $yy += 22
+    $clb = New-Object Windows.Forms.CheckedListBox; $clb.Location = New-Object Drawing.Point(8, $yy); $clb.Size = New-Object Drawing.Size(760, 150); $clb.CheckOnClick = $true; $clb.Font = New-Object Drawing.Font('Segoe UI', 9)
+    $orc = @(Get-TodosAchados | Where-Object { $_.Upgrade } | Sort-Object @{e = { Get-RankSev $_.Severidade } })
+    if ($orc.Count) { foreach ($o in $orc) { $tag = switch ($o.Severidade) { 'Crítico' { 'Urgente' } 'Alto' { 'Recomendado' } 'Médio' { 'Planejar' } default { 'Opcional' } }; [void]$clb.Items.Add(("[{0}] {1}" -f $tag, $o.Achado)) } }
+    else { [void]$clb.Items.Add('Nenhum upgrade sugerido — apenas a revisão/entrega.') }
+    $hp.Controls.Add($clb); $Global:EntregaAprov = $clb; $yy += 162
+    $lbP = New-Object Windows.Forms.Label; $lbP.Text = 'Prazo de entrega (ex.: 10/11):'; $lbP.Location = New-Object Drawing.Point(8, ($yy + 4)); $lbP.AutoSize = $true; $hp.Controls.Add($lbP)
+    $txP = New-Object Windows.Forms.TextBox; $txP.Location = New-Object Drawing.Point(200, $yy); $txP.Size = New-Object Drawing.Size(180, 24); $hp.Controls.Add($txP); $Global:EntregaPrazo = $txP; $yy += 44
+    $btF = New-Object Windows.Forms.Button; $btF.Text = 'Finalizar atendimento (gerar laudo + parecer)'; $btF.Location = New-Object Drawing.Point(8, $yy); $btF.Size = New-Object Drawing.Size(360, 40); $btF.FlatStyle = 'Flat'; $btF.BackColor = [Drawing.Color]::FromArgb(30, 142, 62); $btF.ForeColor = 'White'; $btF.Font = New-Object Drawing.Font('Segoe UI', 10, [Drawing.FontStyle]::Bold); $btF.FlatAppearance.BorderSize = 0
+    $out = New-Object Windows.Forms.Label; $out.Location = New-Object Drawing.Point(8, ($yy + 48)); $out.Size = New-Object Drawing.Size(770, 40); $out.ForeColor = [Drawing.Color]::FromArgb(30, 110, 50); $Global:EntregaSaida = $out
+    $btF.Add_Click({
+        if (-not $Global:Resultados.Count) { return }
+        $btF.Enabled = $false; $form.Cursor = 'WaitCursor'; $Global:EntregaSaida.Text = 'Gerando laudo e parecer...'; [System.Windows.Forms.Application]::DoEvents()
+        try {
+            $rel = Get-Relatorio
+            $aprov = @($Global:EntregaAprov.CheckedItems | ForEach-Object { [string]$_ })
+            $linhas = @()
+            $linhas += 'ATENDIMENTO FINALIZADO'
+            $linhas += ("Cliente: {0}" -f $txtCliente.Text.Trim())
+            $linhas += ("OS / chamado: {0}" -f $txtOS.Text.Trim())
+            $linhas += ("Técnico: {0}" -f $txtTecnico.Text.Trim())
+            $linhas += ("Prazo de entrega: {0}" -f $Global:EntregaPrazo.Text.Trim())
+            $linhas += ("Finalizado em: {0}" -f (Get-Date).ToString('dd/MM/yyyy HH:mm'))
+            $linhas += ''
+            $linhas += 'Itens aprovados pelo cliente:'
+            if ($aprov.Count) { foreach ($a in $aprov) { $linhas += "  - $a" } } else { $linhas += '  (nenhum item marcado)' }
+            [IO.File]::WriteAllText((Join-Path $rel.Pasta 'entrega.txt'), ($linhas -join "`r`n"), (New-Object System.Text.UTF8Encoding $true))
+            $Global:EntregaSaida.Text = "Atendimento finalizado. Laudo, parecer e resumo da entrega salvos na pasta do atendimento."
+            [System.Windows.Forms.MessageBox]::Show($form, "Atendimento finalizado com sucesso.`r`n`r`nLaudo e parecer gerados e resumo da entrega salvo em:`r`n$($rel.Pasta)", 'Entrega', 'OK', 'Information') | Out-Null
+        }
+        catch { [System.Windows.Forms.MessageBox]::Show($form, "Erro ao finalizar: $($_.Exception.Message)", 'Entrega', 'OK', 'Error') | Out-Null; $Global:EntregaSaida.Text = '' }
+        finally { $btF.Enabled = $true; $form.Cursor = 'Default' }
+    })
+    $hp.Controls.AddRange(@($btF, $out))
+    $tp.Controls.Add($hp); [void]$tabs.TabPages.Add($tp); $Global:TabEntrega = $tp
+}
+
 function Show-TabelaPrecos {
     $dlg = New-Object Windows.Forms.Form
     $dlg.Text = 'Tabela de precos (seus valores)'; $dlg.Size = New-Object Drawing.Size(566, 520)
@@ -3601,6 +3741,7 @@ $btnIniciar.Add_Click({
         Write-LogUI 'Montando o orçamento...'
         [System.Windows.Forms.Application]::DoEvents()
         try { Build-Orcamento } catch { Write-LogUI "Falha no orçamento: $($_.Exception.Message)" }
+        try { Build-Entrega } catch { Write-LogUI "Falha na tela de entrega: $($_.Exception.Message)" }
         if ($Global:TabOrc) { try { $tabs.SelectedTab = $Global:TabOrc } catch {} }
         Write-LogUI 'Abrindo o laudo...'
         [System.Windows.Forms.Application]::DoEvents()
